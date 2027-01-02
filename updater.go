@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
@@ -124,7 +125,11 @@ func (u *Updater) ListStopped(ctx context.Context, exclude map[string]bool) ([]S
 
 // UpdateStopped pulls newer images for stopped (created/exited) containers and recreates them without starting.
 func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, error) {
-	var res Result
+	res := Result{
+		Updated: []string{},
+		Skipped: []string{},
+		Errors:  []string{},
+	}
 
 	list, err := u.cli.ContainerList(ctx, mobyClient.ContainerListOptions{All: true})
 	if err != nil {
@@ -223,6 +228,11 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 		}
 
 		if opts.DryRun {
+			replaced[item.id] = item.id
+			if sid := shortID(item.id); sid != "" && sid != item.id {
+				replaced[sid] = item.id
+			}
+			replaced[item.name] = item.id
 			res.Updated = append(res.Updated, item.name+" (dry-run)")
 			continue
 		}
@@ -350,8 +360,10 @@ func (u *Updater) recreateStopped(ctx context.Context, name string, old mobyCont
 		Name:             name,
 	})
 	if err != nil {
-		// Roll back the rename so the original stopped container stays intact.
-		_, _ = u.cli.ContainerRename(ctx, old.ID, mobyClient.ContainerRenameOptions{NewName: name})
+		// Roll back the rename with a detached context so cancellation does not strand the backup.
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, _ = u.cli.ContainerRename(rollbackCtx, old.ID, mobyClient.ContainerRenameOptions{NewName: name})
 		return "", fmt.Errorf("create container: %w", err)
 	}
 
@@ -360,8 +372,10 @@ func (u *Updater) recreateStopped(ctx context.Context, name string, old mobyCont
 			Container:      created.ID,
 			EndpointConfig: endpoints[netName],
 		}); connectErr != nil {
-			_, _ = u.cli.ContainerRemove(ctx, created.ID, mobyClient.ContainerRemoveOptions{Force: true})
-			_, _ = u.cli.ContainerRename(ctx, old.ID, mobyClient.ContainerRenameOptions{NewName: name})
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_, _ = u.cli.ContainerRemove(rollbackCtx, created.ID, mobyClient.ContainerRemoveOptions{Force: true})
+			_, _ = u.cli.ContainerRename(rollbackCtx, old.ID, mobyClient.ContainerRenameOptions{NewName: name})
+			cancel()
 			return "", fmt.Errorf("connect network %s: %w", netName, connectErr)
 		}
 	}

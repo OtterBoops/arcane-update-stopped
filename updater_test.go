@@ -31,6 +31,7 @@ type (
 		wakeOnPull map[string]bool
 		wakeState  map[string]*mobyContainer.State
 		createErr  error
+		onCreate   func()
 		removeErrs map[string]error
 		renames    [][2]string
 		created    []mobyClient.ContainerCreateOptions
@@ -53,12 +54,18 @@ func (f *fakeDocker) ContainerInspect(_ context.Context, id string, _ mobyClient
 	return mobyClient.ContainerInspectResult{Container: f.inspects[id]}, nil
 }
 
-func (f *fakeDocker) ContainerRename(_ context.Context, id string, opts mobyClient.ContainerRenameOptions) (mobyClient.ContainerRenameResult, error) {
+func (f *fakeDocker) ContainerRename(ctx context.Context, id string, opts mobyClient.ContainerRenameOptions) (mobyClient.ContainerRenameResult, error) {
+	if err := ctx.Err(); err != nil {
+		return mobyClient.ContainerRenameResult{}, err
+	}
 	f.renames = append(f.renames, [2]string{id, opts.NewName})
 	return mobyClient.ContainerRenameResult{}, nil
 }
 
 func (f *fakeDocker) ContainerCreate(_ context.Context, opts mobyClient.ContainerCreateOptions) (mobyClient.ContainerCreateResult, error) {
+	if f.onCreate != nil {
+		f.onCreate()
+	}
 	if f.createErr != nil {
 		return mobyClient.ContainerCreateResult{}, f.createErr
 	}
@@ -606,5 +613,82 @@ func TestApplyRaw_DryRunPrecedenceOverLegacySnakeCase(t *testing.T) {
 	})
 	if !legacy.DryRun {
 		t.Fatalf("legacy dry_run=true must still work when dryRun is absent")
+	}
+}
+
+func TestUpdateStopped_RollbackUsesNonCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	fd := &fakeDocker{
+		list: []mobyContainer.Summary{
+			{ID: "c1", Names: []string{"/app"}, State: mobyContainer.StateExited},
+		},
+		inspects: map[string]mobyContainer.InspectResponse{
+			"c1": {
+				ID:     "c1",
+				Image:  "sha256:old",
+				State:  &mobyContainer.State{Running: false},
+				Config: &mobyContainer.Config{Image: "example/app:latest"},
+			},
+		},
+		pulledIDs: map[string]string{"example/app:latest": "sha256:new"},
+		onCreate:  cancel,
+		createErr: context.Canceled,
+	}
+
+	u := &Updater{cli: fd}
+	res, err := u.UpdateStopped(ctx, Options{})
+	if err != nil {
+		t.Fatalf("unexpected top-level error: %v", err)
+	}
+	if len(res.Errors) != 1 {
+		t.Fatalf("expected 1 recreate error, got %v", res.Errors)
+	}
+	if len(fd.renames) != 2 || fd.renames[1] != [2]string{"c1", "app"} {
+		t.Fatalf("expected rollback rename to succeed even after ctx cancel, got %v", fd.renames)
+	}
+}
+
+func TestUpdateStopped_DryRunPropagatesNetworkDepAndNonNilSlices(t *testing.T) {
+	fd := &fakeDocker{
+		list: []mobyContainer.Summary{
+			{ID: "child11111111", Names: []string{"/child"}, State: mobyContainer.StateExited},
+			{ID: "parent1111111", Names: []string{"/parent"}, State: mobyContainer.StateExited},
+		},
+		inspects: map[string]mobyContainer.InspectResponse{
+			"parent1111111": {
+				ID:     "parent1111111",
+				Image:  "sha256:old-parent",
+				State:  &mobyContainer.State{Running: false},
+				Config: &mobyContainer.Config{Image: "example/parent:latest"},
+			},
+			"child11111111": {
+				ID:         "child11111111",
+				Image:      "sha256:same-child",
+				State:      &mobyContainer.State{Running: false},
+				Config:     &mobyContainer.Config{Image: "example/child:latest"},
+				HostConfig: &mobyContainer.HostConfig{NetworkMode: "container:parent1111111"},
+			},
+		},
+		pulledIDs: map[string]string{
+			"example/parent:latest": "sha256:new-parent",
+			"example/child:latest":  "sha256:same-child",
+		},
+	}
+
+	u := &Updater{cli: fd}
+	res, err := u.UpdateStopped(t.Context(), Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("UpdateStopped: %v", err)
+	}
+	if res.Updated == nil || res.Skipped == nil || res.Errors == nil {
+		t.Fatalf("expected non-nil Result slices")
+	}
+	if len(res.Updated) != 2 || res.Updated[0] != "parent (dry-run)" || res.Updated[1] != "child (dry-run)" {
+		t.Fatalf("expected both parent and dependent child in dry-run updated, got %v", res.Updated)
+	}
+	if len(fd.created) != 0 {
+		t.Fatalf("dry-run must not create containers")
 	}
 }
