@@ -33,6 +33,7 @@ const (
 
 var (
 	runMu      sync.Mutex
+	stateMu    sync.RWMutex
 	lastRun    time.Time
 	lastRecord *runRecord
 )
@@ -94,11 +95,11 @@ func showStatus(ctx plugin.Context) error {
 
 	ctx.Result["settings"] = cfg
 	ctx.Result["containers"] = items
-	runMu.Lock()
+	stateMu.RLock()
 	if lastRecord != nil {
 		ctx.Result["lastRun"] = *lastRecord
 	}
-	runMu.Unlock()
+	stateMu.RUnlock()
 	return nil
 }
 
@@ -160,8 +161,13 @@ func runWithCooldown(ctx context.Context, cfg settings, force bool, onProgress f
 	runMu.Lock()
 	defer runMu.Unlock()
 
-	if !force && time.Since(lastRun) < runCooldown {
-		return Result{}, false, nil
+	if !force {
+		stateMu.RLock()
+		sinceLast := time.Since(lastRun)
+		stateMu.RUnlock()
+		if sinceLast < runCooldown {
+			return Result{}, false, nil
+		}
 	}
 
 	u, err := NewDockerUpdater()
@@ -177,14 +183,17 @@ func runWithCooldown(ctx context.Context, cfg settings, force bool, onProgress f
 	}
 	res, err := u.UpdateStopped(ctx, opts)
 	if err == nil {
-		lastRun = time.Now()
+		now := time.Now()
+		stateMu.Lock()
+		lastRun = now
 		lastRecord = &runRecord{
-			At:      lastRun.UTC().Format(time.RFC3339),
+			At:      now.UTC().Format(time.RFC3339),
 			Summary: res.Summary(),
 			Updated: res.Updated,
 			Skipped: res.Skipped,
 			Errors:  res.Errors,
 		}
+		stateMu.Unlock()
 	}
 	return res, true, err
 }
@@ -210,14 +219,14 @@ func applyRaw(cfg *settings, m map[string]any) {
 	if v, ok := m["exclude"].(string); ok {
 		cfg.Exclude = v
 	}
-	switch v := m["dryRun"].(type) {
+	// Back-compat with earlier snake_case key; canonical dryRun takes precedence below.
+	switch v := m["dry_run"].(type) {
 	case bool:
 		cfg.DryRun = v
 	case string:
 		cfg.DryRun = parseBool(v)
 	}
-	// Back-compat with earlier snake_case key.
-	switch v := m["dry_run"].(type) {
+	switch v := m["dryRun"].(type) {
 	case bool:
 		cfg.DryRun = v
 	case string:

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -92,10 +93,10 @@ func (u *Updater) ListStopped(ctx context.Context, exclude map[string]bool) ([]S
 	if err != nil {
 		return nil, fmt.Errorf("list containers: %w", err)
 	}
-	var out []StoppedContainer
+	out := make([]StoppedContainer, 0)
 	for _, c := range list.Items {
 		name := cleanName(c.Names)
-		if (c.State != mobyContainer.StateExited && c.State != mobyContainer.StateCreated) || strings.HasSuffix(name, backupSuffix) {
+		if name == "" || (c.State != mobyContainer.StateExited && c.State != mobyContainer.StateCreated) || strings.HasSuffix(name, backupSuffix) {
 			continue
 		}
 		imgRef := c.Image
@@ -133,7 +134,7 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 	var items []candidate
 	for _, c := range list.Items {
 		name := cleanName(c.Names)
-		if c.State != mobyContainer.StateExited && c.State != mobyContainer.StateCreated {
+		if name == "" || strings.HasSuffix(name, backupSuffix) || (c.State != mobyContainer.StateExited && c.State != mobyContainer.StateCreated) {
 			continue
 		}
 		if shouldSkip(name, c.Labels, opts.Exclude) {
@@ -162,7 +163,16 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 	// Map old container ID/name -> new container ID so network_mode: container:<ref> children follow recreated parents.
 	replaced := make(map[string]string)
 
+	type pullCacheEntry struct {
+		id  string
+		err error
+	}
+	pullCache := make(map[string]pullCacheEntry)
+
 	for i, item := range ordered {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		if opts.OnProgress != nil && len(ordered) > 0 {
 			pct := (i * 95) / len(ordered)
 			opts.OnProgress(pct, fmt.Sprintf("Checking %s (%d/%d)", item.name, i+1, len(ordered)))
@@ -170,10 +180,24 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 		newParentID, parentReplaced := replaced[item.netDep]
 		ref := item.inspect.Config.Image
 
-		pulledID, pullErr := u.pullImage(ctx, ref)
+		cached, hasCached := pullCache[ref]
+		var pulledID string
+		var pullErr error
+		if hasCached {
+			pulledID, pullErr = cached.id, cached.err
+		} else {
+			pulledID, pullErr = u.pullImage(ctx, ref)
+			if ctx.Err() == nil {
+				pullCache[ref] = pullCacheEntry{id: pulledID, err: pullErr}
+			}
+		}
 		if pullErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: pull %s: %v", item.name, ref, pullErr))
-			continue
+			if !parentReplaced {
+				continue
+			}
+			// Parent was already recreated and removed; still rewire this child using its local image.
+			pulledID = ""
 		}
 
 		imageChanged := pulledID != "" && pulledID != item.inspect.Image
@@ -189,8 +213,12 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 			continue
 		}
 		fresh := freshRes.Container
-		if fresh.State != nil && fresh.State.Running {
+		if isContainerActive(fresh.State) {
 			res.Skipped = append(res.Skipped, item.name+" (woke during pull)")
+			continue
+		}
+		if fresh.Config == nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("%s: re-inspect: missing container config", item.name))
 			continue
 		}
 
@@ -200,12 +228,17 @@ func (u *Updater) UpdateStopped(ctx context.Context, opts Options) (Result, erro
 		}
 
 		newID, recreateErr := u.recreateStopped(ctx, item.name, fresh, pulledID, newParentID)
+		if newID != "" {
+			replaced[item.id] = newID
+			if sid := shortID(item.id); sid != "" && sid != item.id {
+				replaced[sid] = newID
+			}
+			replaced[item.name] = newID
+		}
 		if recreateErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", item.name, recreateErr))
 			continue
 		}
-		replaced[item.id] = newID
-		replaced[item.name] = newID
 		res.Updated = append(res.Updated, item.name)
 	}
 
@@ -237,13 +270,13 @@ func (u *Updater) pullImage(ctx context.Context, ref string) (string, error) {
 }
 
 func (u *Updater) recreateStopped(ctx context.Context, name string, old mobyContainer.InspectResponse, newImageID, newNetParentID string) (string, error) {
-	shortID := old.ID
-	if len(shortID) > 12 {
-		shortID = shortID[:12]
+	if old.Config == nil {
+		return "", fmt.Errorf("missing container config")
 	}
+	sid := shortID(old.ID)
 
 	cfg := *old.Config
-	if cfg.Hostname == shortID {
+	if cfg.Hostname == sid {
 		cfg.Hostname = ""
 	}
 	if old.Config.Labels != nil {
@@ -265,7 +298,7 @@ func (u *Updater) recreateStopped(ctx context.Context, name string, old mobyCont
 		hostCfg = &hc
 	}
 
-	endpoints := buildEndpointSettings(old.NetworkSettings, shortID)
+	endpoints := buildEndpointSettings(old.NetworkSettings, sid)
 	if hostCfg != nil {
 		if hostCfg.NetworkMode.IsContainer() || hostCfg.NetworkMode.IsHost() {
 			cfg.Hostname = ""
@@ -277,18 +310,32 @@ func (u *Updater) recreateStopped(ctx context.Context, name string, old mobyCont
 	}
 
 	// Pass at most one network to ContainerCreate (Docker API < 1.44 rejects >1),
-	// then connect any extra networks after creation.
+	// matching HostConfig.NetworkMode when possible, then connect any extra networks after creation.
 	var createNetCfg *mobyNetwork.NetworkingConfig
 	var extraNets []string
 	if len(endpoints) > 0 {
 		netNames := slices.Sorted(maps.Keys(endpoints))
 		primary := netNames[0]
+		if hostCfg != nil {
+			mode := string(hostCfg.NetworkMode)
+			if _, ok := endpoints[mode]; ok {
+				primary = mode
+			} else if mode == "default" {
+				if _, ok := endpoints["bridge"]; ok {
+					primary = "bridge"
+				}
+			}
+		}
 		createNetCfg = &mobyNetwork.NetworkingConfig{
 			EndpointsConfig: map[string]*mobyNetwork.EndpointSettings{
 				primary: endpoints[primary],
 			},
 		}
-		extraNets = netNames[1:]
+		for _, netName := range netNames {
+			if netName != primary {
+				extraNets = append(extraNets, netName)
+			}
+		}
 	}
 
 	backupName := name + backupSuffix
@@ -330,17 +377,18 @@ func preserveAnonymousVolumes(binds []string, hcMounts []mobyMount.Mount, active
 	seen := make(map[string]bool, len(out)+len(hcMounts))
 	for _, b := range out {
 		parts := strings.Split(b, ":")
-		if len(parts) >= 2 {
-			seen[parts[1]] = true
+		if len(parts) >= 2 && parts[1] != "" {
+			seen[path.Clean(parts[1])] = true
 		}
 	}
 	for _, m := range hcMounts {
 		if m.Target != "" {
-			seen[m.Target] = true
+			seen[path.Clean(m.Target)] = true
 		}
 	}
 	for _, m := range active {
-		if m.Type != mobyMount.TypeVolume || m.Name == "" || m.Destination == "" || seen[m.Destination] {
+		dest := path.Clean(m.Destination)
+		if m.Type != mobyMount.TypeVolume || m.Name == "" || m.Destination == "" || seen[dest] {
 			continue
 		}
 		spec := m.Name + ":" + m.Destination
@@ -348,7 +396,7 @@ func preserveAnonymousVolumes(binds []string, hcMounts []mobyMount.Mount, active
 			spec += ":ro"
 		}
 		out = append(out, spec)
-		seen[m.Destination] = true
+		seen[dest] = true
 	}
 	return out
 }
@@ -408,16 +456,36 @@ func networkParentID(hc *mobyContainer.HostConfig) string {
 	}
 	mode := string(hc.NetworkMode)
 	if id, ok := strings.CutPrefix(mode, "container:"); ok {
-		return id
+		return strings.TrimPrefix(id, "/")
 	}
 	return ""
 }
 
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func isContainerActive(st *mobyContainer.State) bool {
+	if st == nil {
+		return false
+	}
+	if st.Running || st.Restarting || st.Paused {
+		return true
+	}
+	return st.Status != "" && st.Status != mobyContainer.StateExited && st.Status != mobyContainer.StateCreated
+}
+
 // orderByNetworkDep puts network_mode parents before their children so children get the new parent ID.
 func orderByNetworkDep(items []candidate) []candidate {
-	byRef := make(map[string]candidate, len(items)*2)
+	byRef := make(map[string]candidate, len(items)*3)
 	for _, it := range items {
 		byRef[it.id] = it
+		if sid := shortID(it.id); sid != "" && sid != it.id {
+			byRef[sid] = it
+		}
 		if it.name != "" {
 			byRef[it.name] = it
 		}
